@@ -303,8 +303,9 @@
 const LEAD = 2.8;
 const PERFECT_WINDOW = 0.075;
 const LEVEL = { easy: 0, normal: 1, hard: 2 };
-const APPROACH = { easy: 1.82, normal: 1.58, hard: 1.34 };
+const APPROACH = { easy: 0.98, normal: 0.84, hard: 0.70 };
 const BAND = { easy: 0.55, normal: 0.62, hard: 0.69 };
+const CHART_VERSION = 2;
 const FAIL_TEXT = {
   empty: '点到空白的地方了',
   miss: '有黑键掉下去了',
@@ -871,9 +872,18 @@ function tapClick() {
   trackNode(o);
 }
 
+function heardDelay() {
+  if (!audioCtx) return 0;
+  const out = audioCtx.outputLatency;
+  if (typeof out === 'number' && isFinite(out) && out >= 0.008 && out <= 0.22) return out;
+  const base = audioCtx.baseLatency;
+  if (typeof base === 'number' && isFinite(base) && base >= 0.005 && base <= 0.12) return base + 0.02;
+  return 0.04;
+}
+
 function songTime() {
   if (!audioCtx) return 0;
-  return audioCtx.currentTime - origin;
+  return audioCtx.currentTime - origin - heardDelay();
 }
 
 function layout() {
@@ -1513,15 +1523,33 @@ function startBuiltIn(id, difficulty) {
   });
 }
 
-function startImported(record, difficulty) {
+async function startImported(record, difficulty) {
   if (mode === 'play') return;
+  const ctxA = ensureAudio();
+  ctxA.resume();
+  if (record.blob && record.analysisVersion !== CHART_VERSION) {
+    const token = ++analyzeToken;
+    showModal('正在更新谱面', '正在按这首歌的节奏重排…', null, { progress: true, progressValue: 0.08, hideOk: true, cancelText: '取消', onCancel: () => { analyzeToken++; } });
+    try {
+      await reanalyzeRecord(record, record.variant || 0);
+      if (token !== analyzeToken) return;
+      if (!record.unsaved) await idbPut(record);
+      hideModal();
+      renderSaved();
+    } catch (err) {
+      if (token !== analyzeToken) { hideModal(); return; }
+      hideModal();
+      if (!record.charts || !record.charts[difficulty]) {
+        showModal('没能更新谱面', err.message || '请重新导入这首歌。', null);
+        return;
+      }
+    }
+  }
   const chart = record.charts && record.charts[difficulty];
   if (!chart || !chart.length) {
     showModal('还不能玩', '这首歌没有可用的谱面。', null);
     return;
   }
-  const ctxA = ensureAudio();
-  ctxA.resume();
   record.blob.arrayBuffer().then((buf) => ctxA.decodeAudioData(buf.slice(0))).then((audioBuffer) => {
     begin({
       kind: 'import',
@@ -1859,9 +1887,10 @@ async function detectRhythm(audioBuffer, onProgress, token) {
     for (let i = 1; i < fftSize / 2; i++) {
       const mag = Math.hypot(re[i], im[i]);
       spec[i] = mag;
-      const d = mag - prev[i];
+      const logm = Math.log(1 + mag);
+      const d = logm - prev[i];
       if (d > 0) fl += d;
-      prev[i] = mag;
+      prev[i] = logm;
       const b = bandOf[i];
       if (b >= 0) bsum[b] += mag;
       if (mag > peakMag) { peakMag = mag; peakBin = i; }
@@ -1886,7 +1915,11 @@ async function detectRhythm(audioBuffer, onProgress, token) {
     bands[f * 4 + 1] = bsum[1];
     bands[f * 4 + 2] = bsum[2];
     bands[f * 4 + 3] = bsum[3];
-    chordAt[f] = secondBin > 0 && secondMag > peakMag * 0.42 && valley < secondMag * 0.62 ? 1 : 0;
+    const hz1 = peakBin * binHz;
+    const hz2 = secondBin > 0 ? secondBin * binHz : 0;
+    const ratio = hz1 > 0 && hz2 > 0 ? Math.max(hz1, hz2) / Math.min(hz1, hz2) : 99;
+    const harmonic = [2, 3, 4, 5].some((h) => Math.abs(ratio - h) < 0.08);
+    chordAt[f] = !harmonic && secondBin > 0 && secondMag > peakMag * 0.48 && valley < Math.min(peakMag, secondMag) * 0.55 ? 1 : 0;
     let energy = 0;
     let count = 0;
     for (let i = 0; i < fftSize; i += 4) {
@@ -1896,9 +1929,16 @@ async function detectRhythm(audioBuffer, onProgress, token) {
     }
     rms[f] = Math.sqrt(energy / count);
   }
+  let emax = 0.0001;
+  const ediff = new Float32Array(frames);
+  for (let f = 1; f < frames; f++) {
+    const d = rms[f] - rms[f - 1];
+    ediff[f] = d > 0 ? d : 0;
+    if (ediff[f] > emax) emax = ediff[f];
+  }
   const sorted = Array.from(flux).sort((a, b) => a - b);
-  const p95 = sorted[Math.floor(sorted.length * 0.95)] || 1;
-  for (let i = 0; i < frames; i++) flux[i] /= p95;
+  const p90 = sorted[Math.floor(sorted.length * 0.9)] || 1;
+  for (let i = 0; i < frames; i++) flux[i] = flux[i] / p90 + 0.45 * (ediff[i] / emax);
   const hopT = hop / dstSr;
   const raw = [];
   const rad = 6;
@@ -1908,14 +1948,14 @@ async function detectRhythm(audioBuffer, onProgress, token) {
     for (let j = i - rad; j <= i + rad; j++) if (j >= 0 && j < frames) win.push(flux[j]);
     win.sort((a, b) => a - b);
     const med = win[Math.floor(win.length / 2)] || 0;
-    if (flux[i] < Math.max(0.2, med * 1.45 + 0.06)) continue;
+    if (flux[i] < Math.max(0.07, med * 1.12 + 0.02)) continue;
     const left = flux[i - 1];
     const mid = flux[i];
     const right = flux[i + 1];
     const denom = left - 2 * mid + right;
     let delta = denom === 0 ? 0 : 0.5 * (left - right) / denom;
     delta = clamp(delta, -0.5, 0.5);
-    const t = ((i + delta) * hop + fftSize * 0.35) / dstSr;
+    const t = ((i + delta) * hop + hop * 0.5) / dstSr;
     if (t < 0.04) continue;
     const braw = [bands[i * 4], bands[i * 4 + 1], bands[i * 4 + 2], bands[i * 4 + 3]];
     const bmax = Math.max.apply(null, braw.concat([1e-6]));
@@ -1927,10 +1967,41 @@ async function detectRhythm(audioBuffer, onProgress, token) {
   const onsets = [];
   for (const o of raw) {
     const prevO = onsets[onsets.length - 1];
-    if (prevO && o.t - prevO.t < 0.07) {
+    if (prevO && o.t - prevO.t < 0.05) {
       if (o.strength > prevO.strength) onsets[onsets.length - 1] = o;
     } else onsets.push(o);
   }
+  const atkWin = Math.max(4, Math.floor(0.005 * dstSr));
+  for (const o of onsets) {
+    const center = Math.floor(o.t * dstSr);
+    const rad = Math.floor(0.028 * dstSr);
+    let prevE = 0;
+    let bestD = -1;
+    let best = center;
+    const start = Math.max(0, center - rad);
+    const end = Math.min(n - atkWin - 1, center + rad);
+    for (let i = start; i < end; i += 2) {
+      let e = 0;
+      for (let k = 0; k < atkWin; k += 2) {
+        const s = mono[i + k] || 0;
+        e += s * s;
+      }
+      const diffE = e - prevE;
+      if (diffE > bestD) { bestD = diffE; best = i; }
+      prevE = e;
+    }
+    o.t = Math.max(0, best / dstSr);
+  }
+  onsets.sort((a, b) => a.t - b.t);
+  const tightened = [];
+  for (const o of onsets) {
+    const prevO = tightened[tightened.length - 1];
+    if (prevO && o.t - prevO.t < 0.05) {
+      if (o.strength > prevO.strength) tightened[tightened.length - 1] = o;
+    } else tightened.push(o);
+  }
+  onsets.length = 0;
+  for (const o of tightened) onsets.push(o);
   for (const o of onsets) {
     let bestF = o.frame;
     let bestE = rms[o.frame] || 0;
@@ -1945,6 +2016,17 @@ async function detectRhythm(audioBuffer, onProgress, token) {
     while (f < limit && rms[f] > bestE * 0.42) f++;
     o.sustain = Math.max(0, (f - bestF) * hopT);
   }
+  const cleaned = [];
+  for (const o of onsets) {
+    let covered = false;
+    for (const p of onsets) {
+      if (p === o || p.t > o.t || p.t + (p.sustain || 0) < o.t - 0.03) continue;
+      if (p.strength > o.strength * 12 && o.strength < p.strength * 0.08) covered = true;
+    }
+    if (!covered) cleaned.push(o);
+  }
+  onsets.length = 0;
+  for (const o of cleaned) onsets.push(o);
   if (onsets.length < 6) {
     throw new Error('没有检测到清晰的节奏，所以没有生成谱面。请换一首鼓点或旋律更明显的歌。');
   }
@@ -1995,6 +2077,174 @@ function estimateTempo(flux, hopT) {
   return { bpm, beats };
 }
 
+
+function percentile(values, p) {
+  if (!values.length) return 0;
+  const s = values.slice().sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.max(0, Math.floor(p * (s.length - 1))))];
+}
+
+const DENSITY = {
+  easy: { minGap: 0.24, maxGap: 0.52, dropPct: 0.22, perSec: 3.4 },
+  normal: { minGap: 0.15, maxGap: 0.36, dropPct: 0.08, perSec: 5.2 },
+  hard: { minGap: 0.09, maxGap: 0.24, dropPct: 0.0, perSec: 7.5 },
+};
+
+function pickDense(enriched, difficulty, bias) {
+  const cfg = DENSITY[difficulty];
+  const cut = percentile(enriched.map((o) => o.strength), cfg.dropPct) + bias;
+  const chosen = [];
+  let last = -9;
+  for (const o of enriched) {
+    if (o.strength < cut && difficulty !== 'hard') continue;
+    if (o.t - last < cfg.minGap) {
+      const prev = chosen[chosen.length - 1];
+      if (prev && o.strength > prev.strength && o.t - (chosen.length > 1 ? chosen[chosen.length - 2].t : -9) >= cfg.minGap) {
+        chosen[chosen.length - 1] = o;
+        last = o.t;
+      }
+      continue;
+    }
+    chosen.push(o);
+    last = o.t;
+  }
+  for (let pass = 0; pass < 6; pass++) {
+    chosen.sort((a, b) => a.t - b.t);
+    let added = false;
+    for (let i = 0; i < chosen.length - 1; i++) {
+      if (chosen[i + 1].t - chosen[i].t <= cfg.maxGap) continue;
+      let best = null;
+      for (const o of enriched) {
+        if (o.t <= chosen[i].t + cfg.minGap * 0.8 || o.t >= chosen[i + 1].t - cfg.minGap * 0.8) continue;
+        if (!best || o.strength > best.strength) best = o;
+      }
+      if (best && chosen.indexOf(best) < 0) {
+        chosen.push(best);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+  chosen.sort((a, b) => a.t - b.t);
+  const kept = [];
+  for (const o of chosen) {
+    const recent = [];
+    for (let i = kept.length - 1; i >= 0 && o.t - kept[i].t < 1; i--) recent.push(i);
+    if (recent.length >= cfg.perSec) {
+      let weakI = -1;
+      let weakS = o.strength;
+      for (const i of recent) {
+        if (kept[i].strength < weakS) { weakS = kept[i].strength; weakI = i; }
+      }
+      if (weakI >= 0) kept.splice(weakI, 1, o);
+      continue;
+    }
+    kept.push(o);
+  }
+  kept.sort((a, b) => a.t - b.t);
+  return kept;
+}
+
+function shapePicked(picked, difficulty) {
+  const notes = [];
+  const chordCut = percentile(picked.map((o) => o.strength), 0.62);
+  let lastDouble = -9;
+  const rapidGroups = [];
+  if (difficulty === 'hard') {
+    let run = [];
+    const flush = () => {
+      if (run.length >= 4) rapidGroups.push(run.slice());
+      run = [];
+    };
+    for (const o of picked) {
+      if (!run.length || o.t - run[run.length - 1].t <= 0.2) run.push(o);
+      else { flush(); run = [o]; }
+    }
+    flush();
+  }
+  const groupOf = new Map();
+  rapidGroups.forEach((run) => {
+    const gid = 'r' + Math.round(run[0].t * 1000);
+    run.forEach((o) => groupOf.set(o, gid));
+  });
+  for (const o of picked) {
+    let note;
+    if (difficulty !== 'easy' && o.sustain >= 0.62 && !o.dense && o.sustain < 1.6) {
+      note = makeChartNote('hold', o, null);
+    } else if (difficulty !== 'easy' && o.chord && o.strength >= chordCut && o.t - lastDouble >= 0.7) {
+      note = makeChartNote('double', o, 'c' + Math.round(o.t * 1000));
+      lastDouble = o.t;
+    } else if (difficulty === 'hard' && groupOf.has(o)) {
+      note = makeChartNote('rapid', o, groupOf.get(o));
+    } else {
+      note = makeChartNote('tap', o, null);
+    }
+    notes.push(note);
+  }
+  if (difficulty === 'hard') addShortSlides(notes);
+  return notes;
+}
+
+function addShortSlides(notes) {
+  const runs = [];
+  let run = [];
+  const taps = notes.filter((n) => n.type === 'tap' || n.type === 'rapid');
+  for (const n of taps) {
+    if (!run.length || (n.time - run[run.length - 1].time <= 0.22 && Math.abs(n.lane - run[run.length - 1].lane) <= 1)) run.push(n);
+    else { if (run.length >= 4) runs.push(run.slice()); run = [n]; }
+  }
+  if (run.length >= 4) runs.push(run);
+  for (const run of runs) {
+    const lanes = run.map((n) => n.lane);
+    if (Math.max.apply(null, lanes) - Math.min.apply(null, lanes) < 2) continue;
+    if (run[run.length - 1].time - run[0].time > 1.15) continue;
+    const gid = 's' + Math.round(run[0].time * 1000);
+    const slide = {
+      type: 'slide',
+      time: run[0].time,
+      end: run[run.length - 1].time,
+      lane: run[0].lane,
+      group: gid,
+      strength: Math.max.apply(null, run.map((n) => n.strength || 0)),
+      points: run.map((n) => ({ t: n.time, lane: n.lane })),
+    };
+    const idx = notes.indexOf(run[0]);
+    run.forEach((n) => {
+      const at = notes.indexOf(n);
+      if (at >= 0) notes.splice(at, 1);
+    });
+    notes.splice(Math.max(0, idx), 0, slide);
+  }
+}
+
+function spreadLanes(notes, visualGap) {
+  const last = [-99, -99, -99, -99];
+  const ordered = notes.slice().sort((a, b) => a.time - b.time || a.lane - b.lane);
+  for (const n of ordered) {
+    if (n.type === 'slide') {
+      for (const p of n.points || []) last[p.lane] = Math.max(last[p.lane], p.t);
+      continue;
+    }
+    if (n.type === 'double') {
+      const mate = ordered.find((m) => m !== n && m.group === n.group && m.type === 'double');
+      if (mate && n.lane === mate.lane) mate.lane = (n.lane + 2) % 4;
+      last[n.lane] = n.time;
+      continue;
+    }
+    let lane = n.lane;
+    if (n.time - last[lane] < visualGap) {
+      let best = lane;
+      let bestT = last[lane];
+      for (let k = 0; k < 4; k++) {
+        if (last[k] < bestT) { bestT = last[k]; best = k; }
+      }
+      lane = best;
+    }
+    n.lane = lane;
+    last[lane] = n.type === 'hold' ? n.time + 0.2 : n.time;
+  }
+}
+
 function buildChartsFromAnalysis(analysis, variant, offset) {
   const onsets = analysis.onsets.slice().sort((a, b) => a.t - b.t);
   const beats = analysis.beats || [];
@@ -2020,93 +2270,20 @@ function buildChartsFromAnalysis(analysis, variant, offset) {
     };
   });
   for (const o of enriched) {
-    o.dense = enriched.filter((x) => Math.abs(x.t - o.t) < 0.55).length >= 4;
-  }
-  const easy = [];
-  if (beats.length >= 4) {
-    for (const b of beats) {
-      const cands = enriched.filter((o) => Math.abs(o.t - b) <= 0.07);
-      if (!cands.length) continue;
-      cands.sort((a, c) => c.strength - a.strength);
-      const o = cands[0];
-      if (o.strength < 0.26 + bias) continue;
-      easy.push(makeChartNote('tap', o, null));
+    let near = 0;
+    for (let k = 0; k < enriched.length; k++) {
+      if (Math.abs(enriched[k].t - o.t) < 0.45) near++;
     }
+    o.dense = near >= 5;
+    if (o.nearBeat) o.strength *= 1.08;
   }
-  if (easy.length < 8) {
-    easy.length = 0;
-    let last = -9;
-    const strong = enriched.filter((o) => o.strength >= 0.4 + bias).sort((a, b) => a.t - b.t);
-    for (const o of strong) {
-      if (o.t - last < 0.4) continue;
-      easy.push(makeChartNote('tap', o, null));
-      last = o.t;
-    }
-  }
-  const normal = [];
-  {
-    let last = -9;
-    for (const o of enriched) {
-      if (o.strength < 0.24 + bias) continue;
-      if (!(o.nearBeat || o.nearHalf || o.strength > 0.72 || o.sustain > 0.5)) continue;
-      if (o.t - last < 0.26) continue;
-      normal.push(classified(o, 'normal'));
-      last = o.t;
-    }
-  }
-  const hard = [];
-  {
-    const used = new Set();
-    for (let i = 0; i < enriched.length; i++) {
-      if (used.has(i)) continue;
-      const run = [i];
-      for (let j = i + 1; j < enriched.length; j++) {
-        const dt = enriched[j].t - enriched[run[run.length - 1]].t;
-        if (dt > 0.26) break;
-        if (dt < 0.09) continue;
-        run.push(j);
-        if (run.length >= 6) break;
-      }
-      if (run.length >= 4) {
-        const slice = run.map((k) => enriched[k]);
-        const gapsOk = slice.every((o, idx) => idx === 0 || o.t - slice[idx - 1].t <= 0.24);
-        const lanes = slice.map((o) => o.lane);
-        const moving = Math.max.apply(null, lanes) - Math.min.apply(null, lanes) >= 1;
-        if (gapsOk && moving) {
-          run.forEach((k) => used.add(k));
-          const gid = 's' + Math.round(slice[0].t * 1000);
-          hard.push({
-            type: 'slide',
-            time: slice[0].t,
-            end: slice[slice.length - 1].t,
-            lane: slice[0].lane,
-            lane2: null,
-            group: gid,
-            strength: Math.max.apply(null, slice.map((o) => o.strength)),
-            points: slice.map((o) => ({ t: o.t, lane: o.lane })),
-          });
-          continue;
-        }
-        if (gapsOk && slice.every((o, idx) => idx === 0 || o.t - slice[idx - 1].t <= 0.22)) {
-          const gid = 'r' + Math.round(slice[0].t * 1000);
-          run.forEach((k) => used.add(k));
-          for (const o of slice) hard.push(makeChartNote('rapid', o, gid));
-          continue;
-        }
-      }
-    }
-    for (let i = 0; i < enriched.length; i++) {
-      if (used.has(i)) continue;
-      const o = enriched[i];
-      const floor = o.dense ? 0.2 : 0.4;
-      if (o.strength < floor + bias * 0.5) continue;
-      hard.push(classified(o, 'hard'));
-    }
-  }
+  const easy = shapePicked(pickDense(enriched, 'easy', bias), 'easy');
+  const normal = shapePicked(pickDense(enriched, 'normal', bias), 'normal');
+  const hard = shapePicked(pickDense(enriched, 'hard', bias), 'hard');
   const charts = {
-    easy: finalizeChart(easy, 0.36, 2.3, offset, onsets, 'easy'),
-    normal: finalizeChart(normal, 0.24, 3.6, offset, onsets, 'normal'),
-    hard: finalizeChart(hard, 0.15, 5.4, offset, onsets, 'hard'),
+    easy: finalizeChart(easy, 0.09, 12, offset, onsets, 'easy'),
+    normal: finalizeChart(normal, 0.07, 14, offset, onsets, 'normal'),
+    hard: finalizeChart(hard, 0.055, 16, offset, onsets, 'hard'),
   };
   for (const key of ['easy', 'normal', 'hard']) {
     if (!charts[key] || charts[key].length < 8) {
@@ -2171,22 +2348,43 @@ function finalizeChart(list, minGap, maxPerSec, offset, onsets, difficulty) {
     notes = notes.filter((n) => n.type === 'tap' || n.type === 'hold' || n.type === 'double');
   }
   notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
+  spreadLanes(notes, difficulty === 'easy' ? 0.42 : difficulty === 'normal' ? 0.28 : 0.18);
   const kept = [];
+  const laneUntil = [-99, -99, -99, -99];
   for (const n of notes) {
-    const prev = kept[kept.length - 1];
-    if (prev && Math.abs(n.time - prev.time) < 0.001 && n.lane !== prev.lane) {
+    if (n.type === 'double') {
+      if (kept.some((k) => k.type === 'double' && k.group === n.group && k.time === n.time)) continue;
+      const mate = notes.find((m) => m !== n && m.type === 'double' && m.group === n.group && m.time === n.time);
+      const lanes = [n.lane];
+      if (mate) lanes.push(mate.lane);
+      if (lanes.some((lane) => n.time - laneUntil[lane] < minGap)) {
+        const free = [0, 1, 2, 3].filter((lane) => n.time - laneUntil[lane] >= minGap);
+        if (free.length < lanes.length) continue;
+        n.lane = free[0];
+        if (mate) mate.lane = free[1];
+      }
       kept.push(n);
+      laneUntil[n.lane] = n.time;
+      if (mate) { kept.push(mate); laneUntil[mate.lane] = mate.time; }
       continue;
     }
-    if (prev) {
-      const prevEnd = prev.type === 'hold' || prev.type === 'slide' ? prev.end : prev.time;
-      if (n.time - prevEnd < minGap) continue;
+    if (n.type === 'slide') {
+      const lanes = [...new Set((n.points || []).map((pt) => pt.lane))];
+      if (lanes.some((lane) => n.time - laneUntil[lane] < minGap)) continue;
+      kept.push(n);
+      for (const lane of lanes) laneUntil[lane] = Math.max(laneUntil[lane], n.end);
+      continue;
     }
-    const recent = kept.filter((k) => n.time - k.time < 1 && Math.abs(k.time - n.time) > 0.001).length;
-    if (recent >= maxPerSec && (n.type === 'tap' || n.type === 'rapid')) continue;
+    let lane = n.lane;
+    if (n.time - laneUntil[lane] < minGap) {
+      const alt = [0, 1, 2, 3].find((k) => n.time - laneUntil[k] >= minGap);
+      if (alt == null) continue;
+      lane = alt;
+      n.lane = lane;
+    }
     kept.push(n);
+    laneUntil[lane] = n.type === 'hold' ? Math.min(n.end, n.time + 0.85) : n.time;
   }
-  fixLanes(kept, Math.min(minGap, 0.14));
   separateHolds(kept);
   for (const n of kept) {
     n.time = round4(n.time - offset + LEAD);
@@ -2256,6 +2454,7 @@ async function importFile(file) {
       bpm: analysis.bpm,
       offset,
       variant: 0,
+      analysisVersion: CHART_VERSION,
       trimmed,
       blob,
       analysis: { onsets: analysis.onsets, beats: analysis.beats, bpm: analysis.bpm, duration: analysis.duration },
@@ -2292,25 +2491,44 @@ function sliceAudioBuffer(buffer, start, end) {
   return out;
 }
 
+async function reanalyzeRecord(song, variant) {
+  if (!song.blob) throw new Error('这首歌的音频不在了，请重新导入。');
+  const ctxA = ensureAudio();
+  ctxA.resume();
+  const raw = await song.blob.arrayBuffer();
+  const audioBuffer = await ctxA.decodeAudioData(raw.slice(0));
+  const playBuffer = audioBuffer.duration > 360 ? sliceAudioBuffer(audioBuffer, 0, 360) : audioBuffer;
+  const token = analyzeToken;
+  const analysis = await detectRhythm(playBuffer, (frac, text) => {
+    if (token === analyzeToken) setProgress(0.2 + frac * 0.7, text);
+  }, token);
+  const first = analysis.onsets[0] ? analysis.onsets[0].t : 0;
+  const offset = Math.max(0, first - 0.3);
+  const charts = buildChartsFromAnalysis(analysis, variant, offset);
+  song.offset = offset;
+  song.bpm = analysis.bpm;
+  song.duration = playBuffer.duration;
+  song.analysisVersion = CHART_VERSION;
+  song.variant = variant;
+  song.analysis = { onsets: analysis.onsets, beats: analysis.beats, bpm: analysis.bpm, duration: analysis.duration };
+  song.charts = charts;
+  return song;
+}
+
 async function regenSong(song) {
   const token = ++analyzeToken;
-  showModal('重新生成', '正在按检测到的节奏重排…', null, { progress: true, progressValue: 0.3, hideOk: true });
-  let last = null;
-  for (let k = 1; k <= 4; k++) {
-    const variant = (song.variant + k) % 4;
-    try {
-      const charts = buildChartsFromAnalysis(song.analysis, variant, song.offset || 0);
-      song.variant = variant;
-      song.charts = charts;
-      if (!song.unsaved) await idbPut(song);
-      hideModal();
-      showToast('已按检测到的节奏重新排过');
-      renderSaved();
-      return;
-    } catch (err) { last = err; }
+  showModal('重新生成', '正在按这首歌的节奏重排…', null, { progress: true, progressValue: 0.15, hideOk: true, cancelText: '取消', onCancel: () => { analyzeToken++; } });
+  try {
+    await reanalyzeRecord(song, (song.variant + 1) % 4);
+    if (token !== analyzeToken) return;
+    if (!song.unsaved) await idbPut(song);
+    hideModal();
+    showToast('已按检测到的节奏重新排过');
+    renderSaved();
+  } catch (err) {
+    if (token !== analyzeToken || (err && err.message === 'canceled')) { hideModal(); return; }
+    showModal('没能重新生成', err.message || '还是排不出来。', null);
   }
-  if (token !== analyzeToken) return;
-  showModal('没能重新生成', (last && last.message) || '还是排不出来。', null);
 }
 
 async function deleteSong(song) {
